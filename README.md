@@ -14,11 +14,6 @@ A real-time, anti-spoofing attendance system using a webcam. It detects faces, v
 - **Review queue** — borderline matches are flagged for manual review
 - **Streamlit dashboard** — metrics, logs, manual override, and new-person registration
 
----
-
-## Screenshots
-
-> *(Add your own screenshots here once you run the system)*
 
 ---
 
