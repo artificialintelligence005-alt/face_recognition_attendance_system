@@ -22,6 +22,7 @@ Prerequisites
 import argparse
 import os
 import sys
+import queue
 import cv2
 import numpy as np
 import face_recognition
@@ -32,6 +33,7 @@ import time
 import random
 from scipy.spatial import distance as dist
 from dotenv import load_dotenv
+import pyttsx3
 
 from db_utils import get_db_connection, init_db
 
@@ -78,6 +80,54 @@ MATCH_DIST_THRESHOLD = 75
 MAX_FRAMES_UNSEEN = 15
 
 last_unrecognized_log: float = 0.0
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Voice Feedback (TTS) — runs on a dedicated daemon thread so it never
+# blocks the camera loop. Each face gets an independent cooldown so the
+# same prompt is not repeated every single frame.
+# ────────────────────────────────────────────────────────────────────────────
+
+_tts_queue: queue.Queue = queue.Queue(maxsize=3)
+_tts_face_last: dict[int, tuple[str, float]] = {}   # face_id → (text, timestamp)
+TTS_COOLDOWN = 5.0   # seconds before repeating the same phrase for the same face
+
+
+def _tts_worker():
+    """Owns the pyttsx3 engine on its own thread — required on Windows."""
+    try:
+        engine = pyttsx3.init()
+        engine.setProperty('rate', 155)   # words per minute
+        engine.setProperty('volume', 0.95)
+        while True:
+            text = _tts_queue.get()
+            if text is None:              # sentinel — shut down
+                break
+            engine.say(text)
+            engine.runAndWait()
+    except Exception as exc:
+        print(f"[TTS ERROR] {exc}")
+
+
+_tts_thread = threading.Thread(target=_tts_worker, daemon=True)
+_tts_thread.start()
+
+
+def speak(text: str, face_id: int | None = None):
+    """Queue a TTS message. When face_id is supplied, applies a per-face
+    cooldown so the same prompt is not spoken more than once every
+    TTS_COOLDOWN seconds.
+    """
+    now = time.time()
+    if face_id is not None:
+        last_text, last_time = _tts_face_last.get(face_id, ("", 0.0))
+        if last_text == text and (now - last_time) < TTS_COOLDOWN:
+            return
+        _tts_face_last[face_id] = (text, now)
+    try:
+        _tts_queue.put_nowait(text)
+    except queue.Full:
+        pass   # drop the message rather than block the camera loop
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -390,10 +440,18 @@ def process_dlib_faces(img: np.ndarray, gray: np.ndarray):
         if face['liveness_passed']:
             status_text  = "Verified Live Person"
             status_color = (0, 255, 0)
+            speak("Identity verified.", face['id'])
         elif not is_natural:
             status_text  = "Spoof Detected (Screen/Glare)"
             status_color = (0, 0, 255)
+            speak("Spoof detected. Please use your real face.", face['id'])
         else:
+            voice_map = {
+                "BLINK":      "Please blink your eyes.",
+                "TURN_LEFT":  "Please turn your head to the left.",
+                "TURN_RIGHT": "Please turn your head to the right.",
+                "OPEN_MOUTH": "Please open your mouth.",
+            }
             prompt_map = {
                 "BLINK":      "Action: Please Blink",
                 "TURN_LEFT":  "Action: Look Left",
@@ -402,6 +460,7 @@ def process_dlib_faces(img: np.ndarray, gray: np.ndarray):
             }
             status_text  = prompt_map[face['challenge']]
             status_color = (0, 165, 255)
+            speak(voice_map[face['challenge']], face['id'])
 
         cv2.putText(img, status_text,
                     (rect.left(), label_y - 18),
@@ -446,14 +505,17 @@ def process_recognition(img: np.ndarray):
         if best_dist <= 0.50:
             color, text = (0, 255, 0), f"{best_name} ({best_dist:.2f})"
             mark_attendance(best_name)
+            speak(f"Access granted. Welcome, {best_name.title()}.")
 
         elif best_dist <= 0.60:
             color, text = (0, 255, 255), f"? {best_name} ({best_dist:.2f})"
             log_unrecognized(best_name, best_dist)
+            speak("Identity unclear. Please stand closer to the camera.")
 
         else:
             color, text = (0, 0, 255), f"UNKNOWN ({best_dist:.2f})"
             log_unrecognized("UNKNOWN", best_dist)
+            speak("Unknown person detected. Access denied.")
 
         # Reset so the same person needs to re-verify after each scan
         tracked['liveness_passed'] = False
@@ -484,4 +546,6 @@ try:
 finally:
     cap.release()
     cv2.destroyAllWindows()
+    _tts_queue.put(None)   # gracefully shut down TTS thread
+    _tts_thread.join(timeout=2.0)
     print("[INFO] Camera released. Bye!")
